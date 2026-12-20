@@ -1,12 +1,19 @@
 import { NextResponse } from "next/server";
 import { getCurrentUser } from "@/lib/auth";
 import { isDemoMode } from "@/lib/data";
+import {
+  computeSandboxEvalReport,
+  isValidClassification,
+  recordSandboxDecision,
+  type DecisionAction,
+} from "@/lib/sandbox-store";
 
 interface Body {
   runId?: string;
-  action: "close" | "proceed_deep_dive" | "reassign" | "escalate";
+  action: DecisionAction;
   note?: string;
-  classificationOverride?: string;
+  classificationOverride?: string | null;
+  reviewDurationMs?: number;
 }
 
 export async function POST(
@@ -21,11 +28,32 @@ export async function POST(
   const body = (await req.json()) as Body;
   if (!body.action) return new NextResponse("action required", { status: 400 });
 
+  if (
+    body.classificationOverride !== undefined &&
+    body.classificationOverride !== null &&
+    body.classificationOverride !== "" &&
+    !isValidClassification(body.classificationOverride)
+  ) {
+    return new NextResponse("invalid classificationOverride", { status: 400 });
+  }
+
+  const normalizedOverride =
+    body.classificationOverride && isValidClassification(body.classificationOverride)
+      ? body.classificationOverride
+      : null;
+
   if (isDemoMode()) {
-    process.stdout.write(
-      `[demo] decision: ${user.email} → ${body.action} on ${id} (note: ${body.note ?? "—"})\n`,
-    );
-    return NextResponse.json({ ok: true, demo: true });
+    const decision = await recordSandboxDecision({
+      incidentId: id,
+      runId: body.runId ?? `demo-${id}`,
+      decidedBy: user.email,
+      action: body.action,
+      classificationOverride: normalizedOverride,
+      note: body.note ?? null,
+      reviewDurationMs: body.reviewDurationMs,
+    });
+    const report = await computeSandboxEvalReport();
+    return NextResponse.json({ ok: true, demo: true, decision, eval: report });
   }
 
   const { getDb, incidents, decisions } = await import("@triage/db");
@@ -38,7 +66,7 @@ export async function POST(
     decidedBy: user.email,
     action: body.action,
     note: body.note,
-    classificationOverride: body.classificationOverride,
+    classificationOverride: normalizedOverride,
   });
 
   let newStatus: "closed" | "running" | "escalated" | "awaiting_decision" = "awaiting_decision";

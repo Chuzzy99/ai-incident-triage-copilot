@@ -50,24 +50,30 @@ Three example incidents shipped with the repo demonstrate the spectrum:
 └────────────────────┘    └──────────────────────────────────────────┘
 ```
 
-## Quickstart — demo mode (no infrastructure)
+## Quickstart — Demo / Offline Sandbox Mode (no infrastructure)
 
-This is the fastest way to see the UI. No Postgres, no Redis, no Azure access — the UI reads pre-computed verdicts from `replay-output/`.
+This is the fastest way to explore the full UI, streaming agent reasoning, Human-in-the-Loop analyst overrides, and live `/eval` metrics. **No Azure, Microsoft Sentinel, Postgres, Redis, or Anthropic API key required.**
+
+The sandbox ships with **25 realistic security incidents** across five categories:
+- **Brute-Force Logins** (5) — password sprays, RDP brute-force, credential stuffing, CI/CD token lockouts, NAT retry storms
+- **Impossible Travel** (5) — session token replay, executive CRM hijack, AiTM proxy miss, Zscaler failover, iCloud Private Relay
+- **Privilege Escalation** (5) — Global Admin grant outside PIM, LSASS MiniDump, OAuth consent grant, Kerberoasting, approved PIM window
+- **Phishing Payloads** (5) — Wacatac trojan + C2, Evilginx2 AiTM, Excel macro dropper, OneNote HTA, KnowBe4 simulation
+- **Benign False Positives** (5) — SSPR failed sign-ins, Nessus scanner, signed Intune PowerShell, SharePoint backup spike, CI archive extraction
 
 ```bash
-git clone https://github.com/rod-trent/SIEMTriage.git
-cd SIEMTriage
 npm install
-cp .env.example .env                       # add ANTHROPIC_API_KEY for the replay step
-npm run replay -- --all                    # generates replay-output/*.json
+cp .env.example .env                       # set TRIAGE_DEMO_MODE=1 (enabled by default in apps/web/.env.local)
 echo "TRIAGE_DEMO_MODE=1" > apps/web/.env.local
 npm run dev:web                            # http://localhost:3000
 ```
 
 Pages:
-- `/` — incident queue
-- `/incidents/<id>` — verdict, evidence, deep-dive plan, decision panel, live-streaming agent reasoning
-- `/eval` — accuracy, false-negative rate, confusion matrix, per-case results
+- `/` — Interactive incident queue with category filters, search, KPI strip, and analyst review status
+- `/incidents/<id>` — AI verdict, evidence trail, deep-dive plan, live-streaming reasoning, and **Human-in-the-Loop Override panel** (approve or reclassify any verdict)
+- `/eval` — Live evaluation dashboard tracking **Mean Time to Triage (MTTT)**, **False-Positive Reduction Rate**, **Precision / Recall / F1**, **Confusion Matrix**, category breakdown, and **Auto-Close Gate** (`dangerousAutoCloses` must be 0), with inline approve/reclassify controls and one-click **Reset Sandbox**.
+
+See [`PRD.md`](./PRD.md) for the executive problem statement, user personas, product trade-offs, KPIs, and v2 roadmap.
 
 ## Quickstart — full stack (local DB + queue)
 

@@ -1,11 +1,21 @@
-import { readdir, readFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
-import path from "node:path";
+import {
+  SANDBOX_INCIDENTS,
+  CATEGORY_LABELS,
+  getSandboxIncidentById,
+  type Classification,
+  type IncidentCategory,
+} from "./sandbox-data";
+import {
+  deriveIncidentStatus,
+  getLatestDecisionMap,
+  getSandboxDecisionsForIncident,
+} from "./sandbox-store";
 
 /**
  * Data layer abstraction. In production (DB-backed) this calls Drizzle.
- * In TRIAGE_DEMO_MODE this reads pre-computed verdicts from replay-output/
- * and fixture incident envelopes, so the UI can run with no infrastructure.
+ * In TRIAGE_DEMO_MODE=1 this uses the standalone 25-incident Sandbox dataset
+ * plus a persistent local JSON decision store so the full UI, HITL overrides,
+ * and /eval dashboard work with zero external infrastructure or credentials.
  */
 
 export interface IncidentRow {
@@ -18,6 +28,8 @@ export interface IncidentRow {
   assignee: string | null;
   rawSnapshot: unknown;
   createdTimeUtc: Date;
+  category?: IncidentCategory;
+  categoryLabel?: string;
 }
 
 export interface IncidentQueueRow extends IncidentRow {
@@ -25,6 +37,9 @@ export interface IncidentQueueRow extends IncidentRow {
   latestClassification: string | null;
   latestConfidence: number | null;
   latestNeedsDeepDive: boolean | null;
+  latestAnalystAction?: string | null;
+  latestAnalystOverride?: string | null;
+  reviewState?: "pending" | "approved" | "overridden";
 }
 
 export interface RunRow {
@@ -124,154 +139,122 @@ async function dbGetDecisions(incidentId: string): Promise<DecisionRow[]> {
     .limit(20)) as DecisionRow[];
 }
 
-// --- Demo (file-backed) impl ---
-
-interface ReplayOutput {
-  incidentId: string;
-  verdict: {
-    classification: string;
-    confidence: number;
-    summary: string;
-    needsDeepDive: boolean;
-    deepDivePlan: string[];
-    evidence: { tool: string; query: string; observation: string }[];
-    recommendedActions: { action: string; target: string; rationale: string }[];
-  } | null;
-  steps: AgentStep[];
-  toolCalls: number;
-  durationMs: number;
-}
-
-function replayDir(): string {
-  return path.resolve(process.cwd(), "..", "..", "replay-output");
-}
-
-function fixturesDir(): string {
-  return path.resolve(
-    process.cwd(),
-    "..",
-    "..",
-    "packages",
-    "mcp-soc-tools",
-    "fixtures",
-    "incidents",
-  );
-}
-
-async function loadFixtureIncident(id: string): Promise<{
-  title: string;
-  severity: string;
-  source: string;
-  createdTimeUtc: string;
-  raw: unknown;
-} | null> {
-  const file = path.join(fixturesDir(), id, "incident.json");
-  if (!existsSync(file)) return null;
-  const raw = JSON.parse(await readFile(file, "utf8")) as {
-    title: string;
-    severity: string;
-    source: string;
-    createdTimeUtc: string;
-  };
-  return { ...raw, raw };
-}
-
-async function loadReplay(id: string): Promise<ReplayOutput | null> {
-  const file = path.join(replayDir(), `${id}.json`);
-  if (!existsSync(file)) return null;
-  return JSON.parse(await readFile(file, "utf8")) as ReplayOutput;
-}
+// --- Demo / Offline Sandbox impl (25 built-in realistic incidents) ---
 
 function deriveRunId(incidentId: string): string {
-  // Stable synthetic UUID so links round-trip
   return `demo-${incidentId}`;
-}
-
-async function demoListIncidents(): Promise<IncidentQueueRow[]> {
-  if (!existsSync(replayDir())) return [];
-  const files = (await readdir(replayDir())).filter((f) => f.endsWith(".json"));
-  const rows: IncidentQueueRow[] = [];
-  for (const f of files) {
-    const id = f.replace(/\.json$/, "");
-    const replay = await loadReplay(id);
-    const fixture = await loadFixtureIncident(id);
-    if (!replay || !fixture) continue;
-    rows.push({
-      id,
-      title: fixture.title,
-      severity: fixture.severity,
-      source: fixture.source,
-      status: "awaiting_decision",
-      lastSeenAt: new Date(fixture.createdTimeUtc),
-      assignee: null,
-      rawSnapshot: fixture.raw,
-      createdTimeUtc: new Date(fixture.createdTimeUtc),
-      latestRunId: deriveRunId(id),
-      latestClassification: replay.verdict?.classification ?? null,
-      latestConfidence: replay.verdict?.confidence ?? null,
-      latestNeedsDeepDive: replay.verdict?.needsDeepDive ?? null,
-    });
-  }
-  rows.sort(
-    (a, b) =>
-      severityRank(b.severity) - severityRank(a.severity) ||
-      b.lastSeenAt.getTime() - a.lastSeenAt.getTime(),
-  );
-  return rows;
 }
 
 function severityRank(s: string): number {
   return { High: 3, Medium: 2, Low: 1, Informational: 0 }[s] ?? 0;
 }
 
+async function demoListIncidents(): Promise<IncidentQueueRow[]> {
+  const decisionMap = await getLatestDecisionMap();
+  const rows: IncidentQueueRow[] = SANDBOX_INCIDENTS.map((inc) => {
+    const d = decisionMap.get(inc.id);
+    const aiCls: Classification = inc.verdict.classification;
+    let reviewState: "pending" | "approved" | "overridden" = "pending";
+    if (d) {
+      reviewState =
+        d.classificationOverride && d.classificationOverride !== aiCls
+          ? "overridden"
+          : "approved";
+    }
+    return {
+      id: inc.id,
+      title: inc.title,
+      severity: inc.severity,
+      source: inc.source,
+      status: deriveIncidentStatus(d),
+      lastSeenAt: new Date(d?.decidedAt ?? inc.createdTimeUtc),
+      assignee: d?.decidedBy ?? null,
+      rawSnapshot: inc,
+      createdTimeUtc: new Date(inc.createdTimeUtc),
+      category: inc.category,
+      categoryLabel: CATEGORY_LABELS[inc.category],
+      latestRunId: deriveRunId(inc.id),
+      latestClassification: inc.verdict.classification,
+      latestConfidence: inc.verdict.confidence,
+      latestNeedsDeepDive: inc.verdict.needsDeepDive,
+      latestAnalystAction: d?.action ?? null,
+      latestAnalystOverride: d?.classificationOverride ?? null,
+      reviewState,
+    };
+  });
+
+  rows.sort(
+    (a, b) =>
+      severityRank(b.severity) - severityRank(a.severity) ||
+      b.createdTimeUtc.getTime() - a.createdTimeUtc.getTime(),
+  );
+  return rows;
+}
+
 async function demoGetIncident(id: string): Promise<IncidentRow | null> {
-  const fixture = await loadFixtureIncident(id);
-  if (!fixture) return null;
+  const inc = getSandboxIncidentById(id);
+  if (!inc) return null;
+  const decisionMap = await getLatestDecisionMap();
+  const d = decisionMap.get(id);
   return {
-    id,
-    title: fixture.title,
-    severity: fixture.severity,
-    source: fixture.source,
-    status: "awaiting_decision",
-    lastSeenAt: new Date(fixture.createdTimeUtc),
-    assignee: null,
-    rawSnapshot: fixture.raw,
-    createdTimeUtc: new Date(fixture.createdTimeUtc),
+    id: inc.id,
+    title: inc.title,
+    severity: inc.severity,
+    source: inc.source,
+    status: deriveIncidentStatus(d),
+    lastSeenAt: new Date(d?.decidedAt ?? inc.createdTimeUtc),
+    assignee: d?.decidedBy ?? null,
+    rawSnapshot: inc,
+    createdTimeUtc: new Date(inc.createdTimeUtc),
+    category: inc.category,
+    categoryLabel: CATEGORY_LABELS[inc.category],
   };
 }
 
 async function demoGetRuns(incidentId: string): Promise<RunRow[]> {
-  const replay = await loadReplay(incidentId);
-  if (!replay) return [];
+  const inc = getSandboxIncidentById(incidentId);
+  if (!inc) return [];
+  const decisionMap = await getLatestDecisionMap();
+  const d = decisionMap.get(incidentId);
   return [
     {
       id: deriveRunId(incidentId),
       incidentId,
       phase: "triage",
-      status: "awaiting_decision",
-      startedAt: new Date(Date.now() - replay.durationMs),
+      status: deriveIncidentStatus(d),
+      startedAt: new Date(Date.now() - inc.durationMs),
       finishedAt: new Date(),
-      model: "claude-sonnet-4-6",
-      toolCalls: replay.toolCalls,
-      durationMs: replay.durationMs,
-      verdict: replay.verdict,
-      classification: replay.verdict?.classification ?? null,
-      confidence: replay.verdict?.confidence ?? null,
-      needsDeepDive: replay.verdict?.needsDeepDive ?? null,
+      model: "claude-sonnet-4-6 (sandbox replay)",
+      toolCalls: inc.toolCalls,
+      durationMs: inc.durationMs,
+      verdict: inc.verdict,
+      classification: inc.verdict.classification,
+      confidence: inc.verdict.confidence,
+      needsDeepDive: inc.verdict.needsDeepDive,
       error: null,
     },
   ];
 }
 
-async function demoGetDecisions(_incidentId: string): Promise<DecisionRow[]> {
-  return [];
+async function demoGetDecisions(incidentId: string): Promise<DecisionRow[]> {
+  const rows = await getSandboxDecisionsForIncident(incidentId);
+  return rows.map((d) => ({
+    id: d.id,
+    incidentId: d.incidentId,
+    runId: d.runId,
+    decidedBy: d.decidedBy,
+    decidedAt: new Date(d.decidedAt),
+    action: d.action,
+    classificationOverride: d.classificationOverride,
+    note: d.note,
+  }));
 }
 
 export async function getReplaySteps(
   incidentId: string,
 ): Promise<AgentStep[] | null> {
-  const replay = await loadReplay(incidentId);
-  return replay?.steps ?? null;
+  const inc = getSandboxIncidentById(incidentId);
+  return inc?.steps ?? null;
 }
 
 export function runIdToIncidentId(runId: string): string | null {
