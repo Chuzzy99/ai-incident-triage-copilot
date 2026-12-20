@@ -1,5 +1,6 @@
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { existsSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
@@ -43,31 +44,52 @@ export function isValidClassification(v: unknown): v is Classification {
   return typeof v === "string" && VALID_CLASSIFICATIONS.includes(v as Classification);
 }
 
+const MEMORY_KEY = "__siemtriageSandboxState";
+const globalForSandbox = globalThis as typeof globalThis & {
+  [MEMORY_KEY]?: SandboxStateFile;
+};
+
+function getMemoryState(): SandboxStateFile {
+  if (!globalForSandbox[MEMORY_KEY]) {
+    globalForSandbox[MEMORY_KEY] = { decisions: [] };
+  }
+  return globalForSandbox[MEMORY_KEY];
+}
+
+function setMemoryState(state: SandboxStateFile): void {
+  globalForSandbox[MEMORY_KEY] = { decisions: [...state.decisions] };
+}
+
 function stateFilePath(): string {
-  // Stored under gitignored eval-output/ at workspace root so Next.js routes
-  // and Server Components share state reliably across refreshes.
-  const rootFromWeb = path.resolve(process.cwd(), "..", "..");
-  const root = existsSync(path.join(rootFromWeb, "package.json"))
-    ? rootFromWeb
-    : process.cwd();
-  return path.join(root, "eval-output", "sandbox-decisions.json");
+  // Use os.tmpdir() so writes work on Vercel's read-only serverless filesystem
+  // (/tmp is writable per warm instance), falling back to in-memory if needed.
+  return path.join(os.tmpdir(), "siemtriage-sandbox", "sandbox-decisions.json");
 }
 
 async function readState(): Promise<SandboxStateFile> {
   const file = stateFilePath();
-  if (!existsSync(file)) return { decisions: [] };
   try {
+    if (!existsSync(file)) return getMemoryState();
     const raw = JSON.parse(await readFile(file, "utf8")) as Partial<SandboxStateFile>;
-    return { decisions: Array.isArray(raw.decisions) ? raw.decisions : [] };
+    const loaded: SandboxStateFile = {
+      decisions: Array.isArray(raw.decisions) ? raw.decisions : [],
+    };
+    setMemoryState(loaded);
+    return loaded;
   } catch {
-    return { decisions: [] };
+    return getMemoryState();
   }
 }
 
 async function writeState(state: SandboxStateFile): Promise<void> {
+  setMemoryState(state);
   const file = stateFilePath();
-  await mkdir(path.dirname(file), { recursive: true });
-  await writeFile(file, JSON.stringify(state, null, 2), "utf8");
+  try {
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, JSON.stringify(state, null, 2), "utf8");
+  } catch {
+    // Fall back silently to in-memory state on read-only filesystems.
+  }
 }
 
 export async function getAllSandboxDecisions(): Promise<SandboxDecision[]> {
